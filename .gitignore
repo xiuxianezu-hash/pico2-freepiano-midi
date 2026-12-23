@@ -9,3 +9,8 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+.sketch/
+pc/**/bin/
+pc/**/obj/
+out/

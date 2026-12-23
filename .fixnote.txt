@@ -1,1 +1,0 @@
-                it.SubItems.Add(n.KeyIndex > 0 ? $"'{NoteKeyMap.KeyNameByIndex[n.KeyIndex]}'" : "(无对应键)");

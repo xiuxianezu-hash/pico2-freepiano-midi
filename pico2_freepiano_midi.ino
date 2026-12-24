@@ -42,6 +42,7 @@
 #include "freepiano_keymap.h"
 #include "freepiano_params.h"
 #include "status_led.h"
+#include "t98_light.h"     // T98 逐键灯光驱动（走 PIO-USB Host 的厂商自定义接口）
 
 // ---------------- 硬件与协议常量 ----------------
 #define PIN_USB_HOST_DP   12      // ABrobot USBA 扩展口: D+ = GP12, D- = GP13 (必须连续, D- = D+ + 1)
@@ -305,6 +306,9 @@ static uint8_t g_sim_keys[6] = {0, 0, 0, 0, 0, 0};
 static uint8_t g_pending_release = 0;   // 非阻塞 tap 待松开的 HID 键码, 0=无
 static uint32_t g_release_at = 0;
 
+// 灯光 play 时关掉逐帧打印, 避免串口刷屏拖慢 loop (Q0=详细, Q1=安静)
+static volatile uint8_t g_quiet = 0;
+
 static int hex_nibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -381,6 +385,11 @@ static void print_help(void) {
   Serial.println("  L <mode> [ms]             force WS2812 color (default 3000ms):");
   Serial.println("                            0=red_slow 1=orange_fast 2=blue 3=cyan");
   Serial.println("                            4=green(L) 5=orange(R) 6=yellow 7=magenta 8=red_fast");
+  Serial.println("  N <idx> <RRGGBB>          set one key light (idx 1..103), e.g. N 62 FF0000");
+  Serial.println("  X                         all keys off");
+  Serial.println("  Z                         re-enter T98 custom per-key light mode");
+  Serial.println("  W <0|1>                   light frame variant: 0=65B(with report id) 1=64B(from AA)");
+  Serial.println("  Q <0|1>                   quiet mode (1=stop per-report prints)");
 }
 
 static void handle_command(char *cmd) {
@@ -444,6 +453,54 @@ static void handle_command(char *cmd) {
     return;
   }
 
+  // ── 逐键灯光命令（给 PC 端 MidiFollow 程序用） ──
+  if (op == 'N' || op == 'n') {
+    char *tok = next_token(arg);
+    int idx = atoi(tok);
+    while (tok[0] && tok[0] != ' ' && tok[0] != '\t') tok++;
+    tok = next_token(tok);
+    uint32_t rgb = 0;
+    bool ok = true;
+    for (uint8_t i = 0; i < 6; i++) {
+      int nib = hex_nibble(tok[i]);
+      if (nib < 0) { ok = false; break; }
+      rgb = (rgb << 4) | (uint32_t)nib;
+    }
+    if (!ok || idx < 1 || idx > T98L_MAX_KEYIDX) {
+      Serial.println("ERR: N <key_index 1..103> <RRGGBB>, e.g. N 62 FF0000");
+      return;
+    }
+    t98l_set_key((uint8_t)idx, (uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb);
+    return;
+  }
+
+  if (op == 'X' || op == 'x') {
+    t98l_clear_all();
+    Serial.println("LIGHT: all off");
+    return;
+  }
+
+  if (op == 'Z' || op == 'z') {
+    __atomic_store_n(&t98l_enter_req, true, __ATOMIC_RELEASE);
+    Serial.printf("LIGHT: re-enter custom mode (mounted=%u)\r\n", (unsigned)t98l_ready());
+    return;
+  }
+
+  if (op == 'W' || op == 'w') {
+    // 报文形态切换: W 0 = 65 字节(带前导 ReportID), W 1 = 64 字节(从 AA 起)
+    int v = atoi(next_token(arg));
+    t98l_variant = (v == 1) ? 1 : 0;
+    __atomic_store_n(&t98l_enter_req, true, __ATOMIC_RELEASE);
+    Serial.printf("LIGHT: variant=%u (0=65B 1=64B), 重新进入自定义灯效\r\n", (unsigned)t98l_variant);
+    return;
+  }
+
+  if (op == 'Q' || op == 'q') {
+    g_quiet = (atoi(next_token(arg)) == 0) ? 0 : 1;
+    Serial.printf("QUIET=%u\r\n", (unsigned)g_quiet);
+    return;
+  }
+
   if (op == 'S' || op == 's') {
     Serial.printf("STATUS: midi_mounted=%u kb_mounted=%u vid=%04X pid=%04X keymap=%u sim_mod=%02X\r\n",
                   (unsigned)tud_mounted(), (unsigned)g_kb_mounted,
@@ -455,6 +512,9 @@ static void handle_command(char *cmd) {
     status_led_format(pbuf, sizeof(pbuf),
                       tud_mounted() ? 1 : 0, g_kb_mounted);
     Serial.println(pbuf);
+    Serial.printf("LIGHT: mounted=%u dev=%u itf=%u route=%u variant=%u\r\n",
+                  (unsigned)t98l_ready(), (unsigned)t98l_dev, (unsigned)t98l_itf,
+                  (unsigned)t98l_route, (unsigned)t98l_variant);
     return;
   }
 
@@ -554,7 +614,7 @@ void loop() {
                   (unsigned)g_param_key);
   }
 
-  if (__atomic_exchange_n(&g_dbg_raw_flag, (uint8_t)0, __ATOMIC_ACQUIRE)) {
+  if (!g_quiet && __atomic_exchange_n(&g_dbg_raw_flag, (uint8_t)0, __ATOMIC_ACQUIRE)) {
     uint16_t n = __atomic_load_n(&g_dbg_raw_len, __ATOMIC_RELAXED);
     uint16_t show = (n < 24) ? n : 24;
     Serial.printf("HID raw(len=%u):", (unsigned)n);
@@ -573,7 +633,8 @@ void loop() {
   }
 
   // 逐帧打印 core1 收到的 HID Boot 报告 (真实键盘与串口注入均经过这里)
-  while (__atomic_load_n(&g_dbg_r, __ATOMIC_RELAXED) !=
+  while (!g_quiet &&
+         __atomic_load_n(&g_dbg_r, __ATOMIC_RELAXED) !=
          __atomic_load_n(&g_dbg_w, __ATOMIC_ACQUIRE)) {
     uint8_t r = __atomic_load_n(&g_dbg_r, __ATOMIC_RELAXED);
     Serial.printf("HID report: mod=%02X keys=%02X %02X %02X %02X %02X %02X\r\n",
@@ -635,6 +696,7 @@ void loop() {
     if ((ev_midi.status & 0xF0) == 0x90 && ev_midi.d2 > 0) {
       status_led_notify_note(ev_midi.status & 0x0F, ev_midi.d2);
     }
+    if (g_quiet) continue;
     if ((ev_midi.status & 0xF0) == 0x90) {
       Serial.printf("NoteOn  ch=%u note=%u vel=%u\r\n",
                     (unsigned)(ev_midi.status & 0x0F),
@@ -667,6 +729,9 @@ void setup1() {
 
 void loop1() {
   USBHost.task();
+
+  // T98 灯光: 攒表 → 20ms 内下发整张色表
+  t98l_tick();
 
   // 若 mount 时中断 IN 未启动成功, 周期性补发接收请求
   if ((uint32_t)(millis() - g_last_recv_try) >= 1000) {
@@ -719,6 +784,21 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance,
   }
   g_dbg_if_kbdusage[idx] = is_kbd ? 1 : 0;
 
+  // T98 灯光通道: 厂商自定义接口（UsagePage 0xFF02 / Usage 0x0002），只发 65 字节 Output 报告、不收按键报告
+  bool is_t98_light = false;
+  for (uint16_t i = 0; (uint16_t)(i + 2) < desc_len; i++) {
+    if (desc_report[i] == 0x06 && desc_report[i + 1] == 0x02 && desc_report[i + 2] == 0xFF) {
+      is_t98_light = true;
+      break;
+    }
+  }
+  if (is_t98_light && (vid == 0x1A2C) && (pid == 0x8FFF || pid == 0xA047) && !t98l_ready()) {
+    t98l_on_mount(dev_addr, instance);
+    g_dbg_recv_ret[idx] = 1;     // 该接口不启动接收，避免每秒重试刷屏
+    __atomic_store_n(&g_dbg_mount_evt, (uint8_t)1, __ATOMIC_RELEASE);
+    return;
+  }
+
   if ((itf_protocol == HID_ITF_PROTOCOL_KEYBOARD || is_kbd) &&
       g_kb_instance == 0xFF) {
     g_kb_instance = instance;
@@ -748,6 +828,7 @@ void tuh_hid_set_protocol_complete_cb(uint8_t dev_addr, uint8_t instance, uint8_
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
   (void)dev_addr;
   (void)instance;
+  t98l_on_unmount();          // 灯光通道断开时清空色表，重插后重新进入自定义灯效
   // 清空按键状态, 防止重新插入后残留 NoteOn
   memset(g_prev_codes, 0, sizeof(g_prev_codes));
   memset(g_active_notes, -1, sizeof(g_active_notes));
